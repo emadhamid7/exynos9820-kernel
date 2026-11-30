@@ -1,0 +1,274 @@
+name: Build ExtremeKernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release Tag (OneUI8-9820) v1'
+        required: true
+        default: 'OneUI8-9820-v1'
+
+      notes:
+        description: 'Extra release notes (optional)'
+        required: false
+        default: ''
+
+      label:
+        description: 'Release label'
+        required: true
+        type: choice
+        default: 'Latest'
+        options:
+          - 'Latest'
+          - 'Pre-release'
+          - 'None'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        target:
+          - beyond0lte
+          - beyond1lte
+          - beyond2lte
+          - beyondx
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          echo "::group::Cleaning up disk space"
+
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+
+          sudo apt-get clean
+
+          echo "::endgroup::"
+
+      - name: Set up build environment
+        run: |
+          echo "::group::Installing dependencies"
+
+          sudo apt-get update
+
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq \
+            bc \
+            bison \
+            build-essential \
+            ccache \
+            cpio \
+            curl \
+            flex \
+            gcc \
+            g++ \
+            git \
+            libelf-dev \
+            libncurses-dev \
+            libssl-dev \
+            make \
+            perl \
+            python3 \
+            rsync \
+            unzip \
+            zip
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          echo "::endgroup::"
+
+      - name: Build kernel (${{ matrix.target }})
+        run: |
+          chmod +x build.sh
+
+          ./build.sh \
+            -m "${{ matrix.target }}" \
+            -k y
+
+      - name: Remove UNOFFICIAL from kernel ZIP
+        run: |
+          set -e
+
+          DEVICE="${{ matrix.target }}"
+          OUTPUT="build/out/$DEVICE"
+
+          echo "Checking output directory: $OUTPUT"
+
+          cd "$OUTPUT"
+
+          found=0
+
+          for file in *_UNOFFICIAL*.zip; do
+            [ -f "$file" ] || continue
+
+            new_name="${file//_UNOFFICIAL/}"
+
+            mv "$file" "$new_name"
+
+            echo "Renamed: $file -> $new_name"
+
+            found=1
+          done
+
+          if [ "$found" -ne 1 ]; then
+            echo "ERROR: No unofficial kernel ZIP found!"
+            ls -lah
+            exit 1
+          fi
+
+      - name: Upload artifact (${{ matrix.target }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExtremeKernel-${{ matrix.target }}
+          path: build/out/${{ matrix.target }}/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout source (for changelog)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: raw_artifacts
+
+      - name: Flatten artifacts directory
+        run: |
+          mkdir -p final_artifacts
+
+          find raw_artifacts/ -type f -name "*.zip" \
+            -exec cp {} final_artifacts/ \;
+
+          echo "Release files:"
+          ls -lh final_artifacts/
+
+          count=$(find final_artifacts -maxdepth 1 -name "*.zip" | wc -l)
+
+          if [ "$count" -ne 4 ]; then
+            echo "ERROR: Expected 4 kernel ZIPs, found $count"
+            exit 1
+          fi
+
+      - name: Generate safe Git tag
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          SAFE_TAG=$(echo "$TAG_INPUT" | sed 's/[\/\\:*?"<>| ]/-/g')
+
+          echo "SAFE_TAG=$SAFE_TAG" >> "$GITHUB_ENV"
+
+      - name: Generate changelog
+        env:
+          EXTRA_NOTES: ${{ inputs.notes }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 \
+            --match 'OneUI8-9820-*' \
+            --exclude "$SAFE_TAG" HEAD 2>/dev/null || true)
+
+          KSU_VERSION=$(git -C KernelSU-Next describe --tags --always 2>/dev/null || echo "unknown")
+
+          {
+            echo "## Official Release for ExtremeKernel 9820"
+            echo
+            echo "Automated kernel build for **One UI 8**."
+            echo
+            echo "- **Commit SHA:** \`${GITHUB_SHA}\`"
+            echo "- **Tag Reference:** \`${SAFE_TAG}\`"
+            echo "- **KernelSU-Next:** \`${KSU_VERSION}\`"
+            echo
+
+            if [ -n "$EXTRA_NOTES" ]; then
+              echo "### Notes"
+              echo
+              echo "$EXTRA_NOTES"
+              echo
+            fi
+
+            echo "### Changelog"
+            echo
+
+            if [ -n "$PREV_TAG" ]; then
+              echo "Changes since \`${PREV_TAG}\`:"
+              echo
+              git log --no-merges --pretty=format:"- %s ([\`%h\`](${REPO_URL}/commit/%H))" "${PREV_TAG}..HEAD"
+              echo
+              echo
+              echo "**Full diff:** ${REPO_URL}/compare/${PREV_TAG}...${SAFE_TAG}"
+            else
+              echo "First One UI 8 release. Latest changes:"
+              echo
+              git log --no-merges -n 30 --pretty=format:"- %s ([\`%h\`](${REPO_URL}/commit/%H))"
+              echo
+            fi
+
+            echo
+
+            cat <<'EOF'
+          ### Downloads
+
+          #### Galaxy S10 Series
+
+          | Device | Codename | Download |
+          | :--- | :--- | :--- |
+          | Galaxy S10e | `beyond0lte` | Kernel ZIP |
+          | Galaxy S10 | `beyond1lte` | Kernel ZIP |
+          | Galaxy S10+ | `beyond2lte` | Kernel ZIP |
+          | Galaxy S10 5G | `beyondx` | Kernel ZIP |
+
+          ### Build information
+
+          - Platform: Exynos 9820
+          - Android base: One UI 8
+          - KernelSU-Next: Included
+          - Build type: Device-specific flashable ZIP
+
+          _Make sure you are using a compatible One UI 8 ROM before flashing._
+          EOF
+
+          } > release_body.md
+
+          cat release_body.md
+
+      - name: Create GitHub Release
+        uses: ncipollo/release-action@v1
+        with:
+          tag: ${{ env.SAFE_TAG }}
+          name: "${{ inputs.tag }}"
+          commit: ${{ github.sha }}
+          draft: false
+          prerelease: ${{ inputs.label == 'Pre-release' }}
+          makeLatest: ${{ inputs.label == 'Latest' }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          artifacts: "final_artifacts/*.zip"
+          bodyFile: release_body.md
